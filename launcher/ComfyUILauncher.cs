@@ -118,10 +118,31 @@ static class ComfyUILauncher
         }
     }
 
+    static string ReadExtraArgs()
+    {
+        try
+        {
+            string extraFile = Path.Combine(root, "user", "comfyui-extra-args.txt");
+            if (!File.Exists(extraFile)) return "";
+            var parts = new List<string>();
+            foreach (var raw in File.ReadAllLines(extraFile, Encoding.UTF8))
+            {
+                string line = raw.Trim();
+                if (line.Length == 0 || line.StartsWith("#")) continue;
+                parts.Add(line);
+            }
+            return string.Join(" ", parts);
+        }
+        catch { return ""; }
+    }
+
     static void StartServer(string py)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(logPath));
-        var psi = new ProcessStartInfo(py, "-s main.py --port 8188 --windows-standalone-build --disable-auto-launch --enable-manager --disable-fast-disk")
+        string baseArgs = "-s main.py --port 8188 --windows-standalone-build --disable-auto-launch --enable-manager --disable-fast-disk";
+        string extra = ReadExtraArgs();
+        string allArgs = string.IsNullOrEmpty(extra) ? baseArgs : (baseArgs + " " + extra);
+        var psi = new ProcessStartInfo(py, allArgs)
         {
             WorkingDirectory = root,
             UseShellExecute = false,

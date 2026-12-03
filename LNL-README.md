@@ -4,7 +4,7 @@ Fork từ [Comfy-Org/ComfyUI](https://github.com/Comfy-Org/ComfyUI), thêm:
 
 - `ComfyUI.exe` (nguồn `launcher/ComfyUILauncher.cs`): mở ComfyUI như app — chạy server ẩn, mở cửa sổ riêng, icon khay hệ thống (Thoát = tắt server).
   Cờ: `--port 8188 --windows-standalone-build --disable-auto-launch --enable-manager --disable-fast-disk`
-  (`--disable-fast-disk` tránh lỗi `hostbuf_file_reader_read failed` khi nạp model).
+  (`--disable-fast-disk` tránh lỗi `hostbuf_file_reader_read failed` khi nạp model). Có thể thêm cờ tối ưu GPU theo từng máy trong `user\comfyui-extra-args.txt` (không commit; mỗi dòng 1 cờ hoặc nhóm cờ, bỏ qua dòng `#`).
 - `mcp/comfyui-mcp.mjs`: MCP server (stdio, không cần thư viện) để Claude Code / Codex ra lệnh:
   `comfyui_generate_image`, `comfyui_run_workflow`, `comfyui_list_models`, `comfyui_status`.
 - `CHAY-COMFYUI.bat`: chạy dạng cửa sổ dòng lệnh.
