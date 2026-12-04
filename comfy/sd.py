@@ -36,6 +36,7 @@ import math
 import os
 
 import comfy.utils
+import comfy.checkpoint_convert
 import comfy.ops
 import comfy.model_prefetch
 import comfy.storage
@@ -47,6 +48,7 @@ from . import model_detection
 
 from . import sd1_clip
 from . import sdxl_clip
+import comfy.text_encoders.sensenova
 import comfy.text_encoders.sd2_clip
 import comfy.text_encoders.sd3_clip
 import comfy.text_encoders.sa_t5
@@ -97,8 +99,10 @@ import comfy.text_encoders.gpt_oss
 import comfy.text_encoders.joyimage
 import comfy.text_encoders.moss_image
 import comfy.text_encoders.fibo2
+import comfy.text_encoders.pan2
 
 import comfy.model_patcher
+import comfy.model_state
 import comfy.lora
 import comfy.lora_convert
 import comfy.hooks
@@ -480,7 +484,8 @@ class CLIP:
     def get_key_patches(self):
         return self.patcher.get_key_patches()
 
-    def generate(self, tokens, do_sample=True, max_length=256, temperature=1.0, top_k=50, top_p=0.95, min_p=0.0, repetition_penalty=1.0, seed=None, presence_penalty=0.0, mtp=True):
+    def generate(self, tokens, do_sample=True, max_length=256, temperature=1.0, top_k=50, top_p=0.95, min_p=0.0, repetition_penalty=1.0, seed=None, presence_penalty=0.0, mtp=True, state=None):
+        """Generate tokens into a model state, reusing the CLIP's managed state model."""
         self.cond_stage_model.reset_clip_options()
 
         self.load_model(tokens)
@@ -488,7 +493,12 @@ class CLIP:
         self.cond_stage_model.set_clip_options({"layer": None})
         self.cond_stage_model.set_clip_options({"execution_device": device})
 
+        if state is None:
+            state = comfy.model_state.ModelState()
+            model_management.register_ephemeral_model(state)
+        state.owner = self.patcher
         with model_management.cuda_device_context(device), comfy.ops.use_quantized_matmul(self.cond_stage_model, device):
+            self.cond_stage_model.set_clip_options({"model_state": state})
             return self.cond_stage_model.generate(tokens, do_sample=do_sample, max_length=max_length, temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p, repetition_penalty=repetition_penalty, seed=seed, presence_penalty=presence_penalty, mtp=mtp)
 
     def decode(self, token_ids, skip_special_tokens=True):
@@ -1709,6 +1719,7 @@ class CLIPType(Enum):
     FLUX3 = 37
     MOSS_IMAGE = 38
     FIBO2 = 39
+    PAN2 = 40
 
 
 
@@ -1926,6 +1937,10 @@ def load_text_encoder_state_dicts(state_dicts=[], embedding_directory=None, clip
             clip_target.params["projection_config"] = comfy.text_encoders.minimax_music.detect_merged_config(clip_data[0])
             clip_target.clip = comfy.text_encoders.minimax_music.MiniMaxMusic3TEModel
             clip_target.tokenizer = comfy.text_encoders.minimax_music.MiniMaxMusic3Tokenizer
+        elif "language_model.model.embed_tokens.weight" in clip_data[0] and "language_model.model.norm.weight" in clip_data[0] and "language_model.model.layers.0.self_attn.q_norm_hw.weight" in clip_data[0]:
+            clip_target.clip = comfy.text_encoders.sensenova.SenseNovaTextEncoder
+            clip_target.tokenizer = comfy.text_encoders.sensenova.SenseNovaTokenizer
+            clip_target.params = comfy.text_encoders.sensenova.clip_parameters(clip_data[0])
         elif te_model == TEModel.CLIP_G:
             if clip_type == CLIPType.STABLE_CASCADE:
                 clip_target.clip = sdxl_clip.StableCascadeClipModel
@@ -2076,6 +2091,9 @@ def load_text_encoder_state_dicts(state_dicts=[], embedding_directory=None, clip
             if clip_type == CLIPType.MOSS_IMAGE and te_model == TEModel.QWEN35_9B:  # MOSS-Image: stock Qwen3.5-9B, last hidden state, open think block.
                 clip_target.clip = comfy.text_encoders.moss_image.te(**llama_detect(clip_data), mtp="mtp.fc.weight" in clip_data[0])
                 clip_target.tokenizer = comfy.text_encoders.moss_image.MOSSImageTokenizer
+            elif clip_type == CLIPType.PAN2 and te_model == TEModel.QWEN35_9B:  # PAN 2: stock Qwen3.5-9B, layer 30 of 32, the caption span after the system turn.
+                clip_target.clip = comfy.text_encoders.pan2.te(**llama_detect(clip_data), mtp="mtp.fc.weight" in clip_data[0])
+                clip_target.tokenizer = comfy.text_encoders.pan2.PAN2Tokenizer
             else:
                 qwen35_type = {TEModel.QWEN35_08B: "qwen35_08b", TEModel.QWEN35_2B: "qwen35_2b", TEModel.QWEN35_4B: "qwen35_4b", TEModel.QWEN35_9B: "qwen35_9b", TEModel.QWEN35_27B: "qwen35_27b"}[te_model]
                 clip_target.clip = comfy.text_encoders.qwen35.te(**llama_detect(clip_data), model_type=qwen35_type, mtp="mtp.fc.weight" in clip_data[0],
@@ -2298,6 +2316,7 @@ def load_checkpoint(config_path=None, ckpt_path=None, output_vae=True, output_cl
 
 def load_checkpoint_guess_config(ckpt_path, output_vae=True, output_clip=True, output_clipvision=False, embedding_directory=None, output_model=True, model_options={}, te_model_options={}, disable_dynamic=False):
     sd, metadata = comfy.utils.load_torch_file(ckpt_path, return_metadata=True)
+    sd = comfy.checkpoint_convert.convert_checkpoint(sd)
     out = load_state_dict_guess_config(sd, output_vae, output_clip, output_clipvision, embedding_directory, output_model, model_options, te_model_options=te_model_options, metadata=metadata, disable_dynamic=disable_dynamic)
     if out is None:
         raise RuntimeError("ERROR: Could not detect model type of: {}\n{}".format(ckpt_path, model_detection_error_hint(ckpt_path, sd)))
