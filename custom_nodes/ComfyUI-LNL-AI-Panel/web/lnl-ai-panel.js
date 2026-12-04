@@ -4,6 +4,7 @@ import { api } from "../../scripts/api.js";
 
 const H = { "Content-Type": "application/json", "X-LNL-AI": "1" };
 const LS = "lnl-ai-state-v2";
+const LS_MODELS = "lnl-ai-models-v1";
 const MAX_CONVS = 30;
 
 // ---------- Trạng thái (nhiều cuộc trò chuyện, chuyển từ bản cũ) ----------
@@ -53,7 +54,9 @@ const conv = () => {
   return c;
 };
 let diskTimer = 0;
-const toDisk = () => fetch(api.apiURL("/lnl-ai/state"), { method: "POST", headers: H, body: JSON.stringify(state), keepalive: true }).catch(() => {});
+let stateEtag = "";
+const toDisk = () => fetch(api.apiURL("/lnl-ai/state"), { method: "POST", headers: H, body: JSON.stringify(state), keepalive: true })
+  .then((r) => r.ok ? r.json() : null).then((j) => { if (j?.etag) stateEtag = j.etag; }).catch(() => {});
 const save = () => {
   for (const c of state.convs) c.history = c.history.slice(-120);
   const live = new Set(Object.values(state.curByTab));
@@ -64,13 +67,15 @@ const save = () => {
   // Bản chính nằm trên ổ đĩa (user/lnl-ai/state.json): xoá dữ liệu trình duyệt hay đổi trình duyệt vẫn còn.
   clearTimeout(diskTimer); diskTimer = setTimeout(() => { diskTimer = 0; toDisk(); }, 600);
 };
-// Lấy bản trên ổ đĩa khi mở; bản nào mới hơn thì dùng bản đó (lần đầu: đẩy lịch sử cũ trong trình duyệt lên ổ đĩa).
+// Lấy bản trên ổ đĩa khi mở; hỗ trợ ETag 304 để không đọc/parse lại khi dữ liệu chưa đổi.
 async function loadDisk() {
   try {
-    const r = await fetch(api.apiURL("/lnl-ai/state"), { headers: H });
+    const hdrs = Object.assign({ "X-LNL-AI": "1" }, stateEtag ? { "If-None-Match": stateEtag } : {});
+    const r = await fetch(api.apiURL("/lnl-ai/state"), { headers: hdrs });
+    if (r.status === 304) return;
+    if (r.headers.get("ETag")) stateEtag = r.headers.get("ETag");
     const d = await r.json();
     const hasLocal = state.convs.some((c) => c.history.length);
-    // Lịch sử trong trình duyệt chưa từng lưu ra ổ đĩa thì giữ nó (đẩy lên), không để bản trên ổ đĩa đè.
     if (Array.isArray(d.convs) && d.convs.length && (state.saved ? (d.saved || 0) >= state.saved : !hasLocal)) {
       Object.assign(state, d);
       state.tabMap = state.tabMap || {}; state.curByTab = state.curByTab || {};
@@ -81,8 +86,15 @@ async function loadDisk() {
 }
 window.addEventListener("pagehide", () => { if (diskTimer) { clearTimeout(diskTimer); toDisk(); } });
 
-// ---- Báo khi xong (thông báo Windows + tiếng chuông) khi người dùng đang ở cửa sổ khác ----
+// ---- Báo khi xong (thông báo Windows + tiếng chuông + chấm trên tiêu đề cửa sổ) ----
 let audio = null;
+const setAttention = (on) => {
+  try {
+    const clean = document.title.replace(/^●\s+/, "");
+    document.title = on ? "● " + clean : clean;
+  } catch {}
+};
+window.addEventListener("focus", () => setAttention(false));
 const chime = () => {
   try {
     audio = audio || new AudioContext();
@@ -99,6 +111,7 @@ const chime = () => {
 const askNotify = () => { try { if (state.notify !== false && "Notification" in window && Notification.permission === "default") Notification.requestPermission(); } catch {} };
 const notify = (title, body) => {
   if (state.notify === false || (document.hasFocus() && !document.hidden)) return;
+  setAttention(true);
   chime();
   try { if ("Notification" in window && Notification.permission === "granted") { const n = new Notification(title, { body, tag: "lnl-ai" }); n.onclick = () => { window.focus(); n.close(); }; } } catch {}
 };
@@ -119,6 +132,16 @@ const CSS = `
 .lnl-head b{flex:1;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .lnl-head button{background:none;border:none;color:#aaa;cursor:pointer;font-size:14px;padding:2px 6px;border-radius:5px}
 .lnl-head button:hover{background:#2a2a2a;color:#fff}
+.lnl-dl{flex:0 0 auto;border-bottom:1px solid #2a2a2a;background:#1c212c;padding:6px 10px;display:none;flex-direction:column;gap:6px;font-size:11.5px}
+.lnl-dl.show{display:flex}
+.lnl-dl-row{display:flex;flex-direction:column;gap:3px}
+.lnl-dl-top{display:flex;align-items:center;gap:6px}
+.lnl-dl-top span{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.lnl-dl-top button{background:#2a3142;border:none;color:#cfd6e6;cursor:pointer;padding:1px 6px;border-radius:4px;font-size:11px}
+.lnl-dl-top button:hover{background:#3a455e;color:#fff}
+.lnl-dl-bar{height:4px;background:#2b303c;border-radius:3px;overflow:hidden}
+.lnl-dl-bar i{display:block;height:100%;background:#3b82f6;transition:width .25s}
+.lnl-dl-sub{opacity:.7;font-size:10.5px}
 .lnl-log{flex:1 1 auto;min-height:0;overflow:auto;padding:10px;display:flex;flex-direction:column;gap:10px}
 .lnl-view{display:flex;flex-direction:column;gap:10px}
 .lnl-hist p{margin:8px 4px 4px;font-size:11px;opacity:.55;text-transform:uppercase;letter-spacing:.04em}
@@ -165,8 +188,14 @@ const CSS = `
 .lnl-ctl .go:hover{filter:brightness(1.12)}
 .lnl-ctl .go.stop{background:#3a3e48;font-size:12px}
 .lnl-status{font-size:11px;opacity:.65;margin-top:6px;padding:0 4px;min-height:14px;display:flex;gap:8px}
-.lnl-hist{position:absolute;inset:44px 0 0 0;background:#181818;z-index:4;overflow:auto;padding:8px;display:none}
+.lnl-hist,.lnl-logs{position:absolute;inset:38px 0 0 0;background:#181818;z-index:4;overflow:auto;padding:8px;display:none}
 .lnl-hist.show{display:block}
+.lnl-logs.show{display:flex;flex-direction:column;gap:6px}
+.lnl-logs-head{display:flex;align-items:center;gap:6px;font-size:12px;padding-bottom:6px;border-bottom:1px solid #2a2a2a}
+.lnl-logs-head span{flex:1;opacity:.75;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.lnl-logs-head button{background:#262c3a;border:none;color:#ddd;cursor:pointer;padding:3px 8px;border-radius:5px;font-size:11.5px}
+.lnl-logs-head button:hover{background:#333c50;color:#fff}
+.lnl-logs pre{flex:1;margin:0;padding:8px;background:#101010;border:1px solid #2c2c2c;border-radius:6px;overflow:auto;font-family:ui-monospace,Consolas,monospace;font-size:11px;line-height:1.45;white-space:pre-wrap;word-break:break-word}
 .lnl-hist div{padding:7px 8px;border-radius:6px;cursor:pointer;display:flex;gap:6px;align-items:center}
 .lnl-hist div:hover{background:#262626}.lnl-hist div.cur{background:#24324a}
 .lnl-hist span{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -237,10 +266,11 @@ function addImages(box, text) {
   }
 }
 
-// ---------- Canvas từng tab → server (MCP comfyui chỉ đọc/ghi đúng tab đã ra lệnh) ----------
+// ---------- Canvas từng tab → server (dừng quét khi cửa sổ đang ẩn để tiết kiệm CPU) ----------
 const lastCanvas = new Map();
-const pendingLoad = new Map(); // tab đang ẩn: workflow AI gửi tới sẽ hiện khi bạn mở lại tab đó
-async function syncCanvas() {
+const pendingLoad = new Map();
+async function syncCanvas(force = false) {
+  if (!force && document.hidden) return;
   try {
     const ws = wfStore(); if (!app.graph) return;
     const active = ws?.activeWorkflow;
@@ -275,10 +305,9 @@ api.addEventListener("lnl-ai.load", async (e) => {
       fetch(api.apiURL("/lnl-ai/canvas"), { method: "POST", headers: H, body: JSON.stringify({ tab, name: tabName(target), active: false, ui: ui ? wf : null, api: ui ? null : wf, pending: true, at: Date.now() }) }).catch(() => {});
       return;
     }
-    // Tab đúng đang mở → nạp vào chính tab đó (không mở tab mới). Tab đã bị đóng → mở tab mới, giữ cuộc trò chuyện.
     await loadInto(wf, d, target);
     if (tab && !target) { const a = wfStore()?.activeWorkflow; if (a) { a.__lnlTab = tab; tabOf(a); } }
-    lastCanvas.clear(); setTimeout(syncCanvas, 500);
+    lastCanvas.clear(); setTimeout(() => syncCanvas(true), 500);
   } catch (err) { console.error("[LNL AI] load", err); }
 });
 
@@ -289,6 +318,14 @@ function selectedNodes() {
 
 // ---------- Giao diện ----------
 let MODELS = { claude: [{ id: "", name: "Mặc định của Claude Code", efforts: ["low", "medium", "high", "xhigh", "max"] }], codex: [{ id: "", name: "Mặc định của Codex", efforts: [] }] };
+let modelsEtag = "";
+try {
+  const cached = JSON.parse(localStorage.getItem(LS_MODELS) || "null");
+  if (cached?.data?.claude?.length) MODELS.claude = cached.data.claude;
+  if (cached?.data?.codex?.length) MODELS.codex = cached.data.codex;
+  if (cached?.etag) modelsEtag = cached.etag;
+} catch {}
+
 const EFFORT_VI = { minimal: "Tối thiểu", low: "Thấp", medium: "Vừa", high: "Cao", xhigh: "Rất cao", max: "Tối đa", ultra: "Siêu cao" };
 const AGENTS = [["claude", "Claude Code"], ["codex", "Codex (ChatGPT)"]];
 const TOOLS = [["lean", "Gọn (ít token)"], ["full", "Đầy đủ (mọi MCP/skill)"]];
@@ -302,8 +339,6 @@ function build() {
   if (!document.getElementById("lnl-ai-css")) { const s = el("style"); s.id = "lnl-ai-css"; s.textContent = CSS; document.head.appendChild(s); }
 
   const dock = el("div", "lnl-dock" + (state.open ? "" : " closed"));
-  // Hàng lưới của ComfyUI cao theo nội dung: tự giữ khung bằng đúng phần màn hình còn lại,
-  // để tin nhắn dài/ảnh lớn chỉ cuộn bên trong, ô nhập luôn nằm ở đáy.
   const fitDock = () => {
     const body = document.getElementById("comfyui-body") || host.parentElement;
     const top = Math.max(0, host.getBoundingClientRect().top - (body?.getBoundingClientRect().top || 0));
@@ -320,8 +355,10 @@ function build() {
   const bNew = el("button", "", "＋"); bNew.title = "Cuộc trò chuyện mới";
   const bHist = el("button", "", "🕘"); bHist.title = "Các cuộc trò chuyện";
   const bCompact = el("button", "", "🗜"); bCompact.title = "Tóm gọn cuộc trò chuyện (giảm token cho các tin sau)";
+  const bLogs = el("button", "", "📋"); bLogs.title = "Xem nhật ký ComfyUI server";
+  const bFree = el("button", "", "🧹"); bFree.title = "Giải phóng VRAM / gỡ model khỏi GPU";
   const bBell = el("button", state.notify === false ? "" : "on", "🔔"); bBell.title = "Báo khi AI làm xong / ảnh tạo xong (khi bạn đang ở cửa sổ khác)";
-  bar.append(bAI, bNew, bHist, bCompact, el("div", "sp"), bBell);
+  bar.append(bAI, bNew, bHist, bCompact, bLogs, bFree, el("div", "sp"), bBell);
   dock.append(pane, bar); host.appendChild(dock);
 
   // Kéo mép trái để đổi độ rộng
@@ -339,7 +376,10 @@ function build() {
   const title = el("b");
   const hClose = el("button", null, "✕"); hClose.title = "Thu gọn";
   head.append(title, hClose); pane.appendChild(head);
+
+  const dlBox = el("div", "lnl-dl"); pane.appendChild(dlBox);
   const hist = el("div", "lnl-hist"); pane.appendChild(hist);
+  const logsPane = el("div", "lnl-logs"); pane.appendChild(logsPane);
   const log = el("div", "lnl-log"); pane.appendChild(log);
 
   const inp = el("div", "lnl-in");
@@ -378,10 +418,16 @@ function build() {
   sMode.onchange = () => { state.mode = sMode.value; save(); };
   sTools.onchange = () => { state.tools = sTools.value; save(); };
   fill();
-  fetch(api.apiURL("/lnl-ai/models"), { headers: H }).then((r) => r.json()).then((j) => {
+  // Stale-while-revalidate: đã hiện ngay từ bộ nhớ trình duyệt, kiểm tra lại nền bằng ETag.
+  fetch(api.apiURL("/lnl-ai/models"), { headers: Object.assign({ "X-LNL-AI": "1" }, modelsEtag ? { "If-None-Match": modelsEtag } : {}) }).then(async (r) => {
+    if (r.status === 304 || !r.ok) return;
+    const etag = r.headers.get("ETag") || "";
+    const j = await r.json();
     if (j.claude?.length) MODELS.claude = j.claude;
     if (j.codex?.length) MODELS.codex = j.codex;
     if (j.have && !j.have.codex) AGENTS[1] = ["codex", "Codex (chưa cài)"];
+    modelsEtag = etag;
+    try { localStorage.setItem(LS_MODELS, JSON.stringify({ etag, data: j })); } catch {}
     fill();
   }).catch(() => {});
 
@@ -391,8 +437,90 @@ function build() {
   hClose.onclick = () => setOpen(false);
   window.addEventListener("keydown", (e) => { if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === "l") { e.preventDefault(); e.stopPropagation(); setOpen(!state.open || document.activeElement !== ta); } }, true);
 
+  // ---------- Thanh tiến độ tải model (hiện khi có lượt tải đang chạy / tạm dừng / lỗi) ----------
+  let dlTimer = 0;
+  const doneSeen = new Set();
+  const dlAction = (ep, id) => fetch(api.apiURL("/lnl-ai/download/" + ep), { method: "POST", headers: H, body: JSON.stringify({ id }) }).then(() => pollDownloads()).catch(() => {});
+  async function pollDownloads() {
+    clearTimeout(dlTimer); dlTimer = 0;
+    try {
+      const r = await fetch(api.apiURL("/lnl-ai/downloads"), { headers: H });
+      if (!r.ok) return;
+      const list = await r.json();
+      for (const d of list) {
+        if (d.state === "done" && !doneSeen.has(d.id)) {
+          doneSeen.add(d.id);
+          try { app.refreshComboInNodes?.(); } catch {}
+          status.textContent = `Đã tải xong model ${d.name} (${d.folder})`;
+          notify("Đã tải xong model", `${d.name} → models/${d.folder}`);
+        }
+      }
+      const active = list.filter((d) => d.state === "running" || d.state === "paused" || d.state === "error");
+      dlBox.innerHTML = "";
+      dlBox.classList.toggle("show", active.length > 0);
+      for (const d of active) {
+        const pct = d.total > 0 ? Math.min(100, Math.round((d.done / d.total) * 100)) : 0;
+        const row = el("div", "lnl-dl-row");
+        const top = el("div", "lnl-dl-top");
+        top.appendChild(el("span", null, `⬇ ${d.name} (${d.folder})`));
+        if (d.state === "running") {
+          const bp = el("button", null, "⏸"); bp.title = "Tạm dừng"; bp.onclick = () => dlAction("pause", d.id); top.appendChild(bp);
+        } else {
+          const br = el("button", null, "▶"); br.title = "Tiếp tục tải từ file .part"; br.onclick = () => dlAction("resume", d.id); top.appendChild(br);
+        }
+        const bc = el("button", null, "✕"); bc.title = "Huỷ tải"; bc.onclick = () => dlAction("cancel", d.id); top.appendChild(bc);
+        const barEl = el("div", "lnl-dl-bar"); const fillEl = el("i"); fillEl.style.width = (d.total ? pct : 35) + "%"; barEl.appendChild(fillEl);
+        const mb = `${(d.done / 1048576).toFixed(0)} / ${d.total ? (d.total / 1048576).toFixed(0) : "?"} MB`;
+        const spd = d.speed_bps ? ` · ${(d.speed_bps / 1048576).toFixed(1)} MB/s` : "";
+        const eta = d.eta_sec != null && d.state === "running" ? ` · còn ${d.eta_sec}s` : "";
+        const stTxt = d.state === "paused" ? " · Đã tạm dừng" : d.state === "error" ? ` · Lỗi: ${d.error} (bấm ▶ nối lại)` : ` · ${pct}%`;
+        row.append(top, barEl, el("div", "lnl-dl-sub", mb + spd + eta + stTxt));
+        dlBox.appendChild(row);
+      }
+      if (active.some((d) => d.state === "running")) dlTimer = setTimeout(pollDownloads, 1200);
+    } catch {}
+  }
+  pollDownloads();
+
+  // ---------- Xem nhật ký server & Giải phóng VRAM ----------
+  const loadLogs = async () => {
+    logsPane.innerHTML = "";
+    const hd = el("div", "lnl-logs-head");
+    const sp = el("span", null, "Đang đọc nhật ký server…");
+    const bRef = el("button", null, "↻ Làm mới");
+    const bCls = el("button", null, "Đóng");
+    hd.append(sp, bRef, bCls);
+    const pre = el("pre", null, "");
+    logsPane.append(hd, pre);
+    bRef.onclick = loadLogs;
+    bCls.onclick = () => { logsPane.classList.remove("show"); bLogs.classList.remove("on"); };
+    try {
+      const r = await fetch(api.apiURL("/lnl-ai/logs?lines=160"), { headers: H });
+      const j = await r.json();
+      sp.textContent = j.path ? `📋 ${j.path.split(/[\\/]/).pop()}` : "📋 Nhật ký ComfyUI";
+      pre.textContent = (j.lines || []).join("\n") || "(Chưa có nhật ký)";
+      pre.scrollTop = pre.scrollHeight;
+    } catch (e) { sp.textContent = "Lỗi đọc nhật ký"; pre.textContent = String(e.message || e); }
+  };
+  bLogs.onclick = () => {
+    if (!state.open) setOpen(true);
+    hist.classList.remove("show");
+    const open = !logsPane.classList.contains("show");
+    logsPane.classList.toggle("show", open);
+    bLogs.classList.toggle("on", open);
+    if (open) loadLogs();
+  };
+  bFree.onclick = async () => {
+    status.textContent = "Đang giải phóng VRAM…";
+    try {
+      await fetch(api.apiURL("/free"), { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ unload_models: true, free_memory: true }) });
+      const s = await fetch(api.apiURL("/system_stats")).then((r) => r.json());
+      const d = s.devices?.[0];
+      status.textContent = d ? `Đã giải phóng VRAM · trống ${(d.vram_free / 2 ** 30).toFixed(1)} / ${(d.vram_total / 2 ** 30).toFixed(1)} GB` : "Đã giải phóng VRAM / RAM";
+    } catch (e) { status.textContent = "Không giải phóng được VRAM: " + (e.message || e); }
+  };
+
   // Cuộc trò chuyện
-  // Mỗi cuộc trò chuyện có khung riêng: đổi tab không làm mất lượt AI đang chạy ở tab kia.
   const views = new Map(), runs = new Map(), stat = new Map();
   const isShown = (c) => !!c && log.firstChild === views.get(c.id);
   const setStatus = (c, t) => { stat.set(c.id, t); if (isShown(c)) status.textContent = t; };
@@ -443,7 +571,7 @@ function build() {
       const del = el("button", null, "🗑"); del.title = "Xoá";
       r.append(el("span", null, (runs.has(c.id) ? "⏳ " : "") + (c.title || "Cuộc trò chuyện mới")), el("small", null, new Date(c.at).toLocaleDateString("vi-VN")), del);
       r.onclick = () => {
-        if (c.tab !== curTab) { if (runs.has(c.id)) return; c.tab = curTab; } // chuyển cuộc trò chuyện cũ sang tab này
+        if (c.tab !== curTab) { if (runs.has(c.id)) return; c.tab = curTab; }
         state.curByTab[curTab] = c.id; save(); hist.classList.remove("show"); show();
       };
       del.onclick = (e) => { e.stopPropagation(); if (runs.has(c.id)) return; state.convs = state.convs.filter((x) => x !== c); views.delete(c.id); stat.delete(c.id); save(); renderHist(); show(); };
@@ -454,8 +582,8 @@ function build() {
     const other = state.convs.filter((c) => c.tab !== curTab && c.history.length);
     if (other.length) { hist.appendChild(el("p", null, "Tab khác / đã đóng — bấm để chuyển sang tab này")); other.forEach(row); }
   };
-  bHist.onclick = () => { if (!state.open) setOpen(true); renderHist(); hist.classList.toggle("show"); };
-  bNew.onclick = () => { if (!state.open) setOpen(true); const c = conv(); if (c.history.length) { const n = newConv(state.agent); n.tab = curTab; state.convs.unshift(n); state.curByTab[curTab] = n.id; } save(); hist.classList.remove("show"); show(); ta.focus(); };
+  bHist.onclick = () => { if (!state.open) setOpen(true); logsPane.classList.remove("show"); bLogs.classList.remove("on"); renderHist(); hist.classList.toggle("show"); };
+  bNew.onclick = () => { if (!state.open) setOpen(true); logsPane.classList.remove("show"); bLogs.classList.remove("on"); const c = conv(); if (c.history.length) { const n = newConv(state.agent); n.tab = curTab; state.convs.unshift(n); state.curByTab[curTab] = n.id; } save(); hist.classList.remove("show"); show(); ta.focus(); };
 
   // Ảnh đính kèm + node đang chọn
   let attached = [], withSel = false;
@@ -515,6 +643,7 @@ function build() {
     const agent = state.agent; const who = agent === "codex" ? "Codex" : "Claude";
     if (compact && !c.sessions[agent]) { setStatus(c, "Chưa có gì để tóm gọn"); return; }
     askNotify();
+    logsPane.classList.remove("show"); bLogs.classList.remove("on");
     if (!c.history.length) { viewOf(c).querySelector(".lnl-hint")?.remove(); c.title = (text || "Ảnh").slice(0, 60); show(); }
     c.agent = agent; c.at = Date.now();
     state.convs = [c, ...state.convs.filter((x) => x !== c)];
@@ -528,7 +657,7 @@ function build() {
     addMsg(c, "user", shown); c.history.push({ role: "user", text: shown });
     if (!compact) { ta.value = ""; grow(); } attached = []; withSel = false; bSel.style.color = ""; drawChips(); save();
     runs.set(c.id, "pending"); syncGo();
-    await syncCanvas();
+    await syncCanvas(true);
     const tabW = findTab(c.tab);
     let finished = false; const t0 = Date.now(); const tick = setInterval(() => { if (runs.has(c.id) && !finished) setStatus(c, `${who} đang làm… ${Math.round((Date.now() - t0) / 1000)}s`); }, 1000);
     setStatus(c, who + " đang làm…");
@@ -566,8 +695,8 @@ function build() {
                 flush();
                 const h = { role: "tool", name: b.name, input: b.input, ok: null };
                 c.history.push(h); cards.set(b.id, { card: toolCard(c, b.name, b.input, "", null), h });
+                if (/download_model/.test(b.name || "")) setTimeout(pollDownloads, 600);
               } else if (b.type === "text" && b.text && !cur && !curText && !c.history.some((x) => x.text === b.text)) {
-                // Codex / không có stream từng chữ: hiện cả đoạn
                 cur = addMsg(c, "ai", b.text); curText = b.text; flush();
               }
             }
@@ -582,6 +711,7 @@ function build() {
                 it.card.querySelector("pre").textContent = JSON.stringify(it.h.input, null, 1) + "\n──\n" + it.h.result;
                 const imgs = el("div", "lnl-imgs"); addImages(imgs, txt);
                 if (imgs.children.length) { it.h.imgs = txt.slice(0, 4000); it.card.parentNode.insertBefore(imgs, it.card.nextSibling); scroll(c); }
+                if (/download_model/.test(it.h.name || "")) pollDownloads();
               }
             }
           } else if (ev.type === "result") {
@@ -600,7 +730,6 @@ function build() {
     for (const { h } of cards.values()) if (h.ok == null) h.ok = false;
     if (ok && carry) delete c.carry;
     if (ok && compact && lastAI) {
-      // Phiên mới gọn nhẹ: bỏ phiên cũ, tin sau mang theo bản tóm tắt.
       const note = "— Đã tóm gọn. Tin tiếp theo bắt đầu phiên mới, mang theo bản tóm tắt ở trên. —";
       c.carry = lastAI.slice(0, 8000); c.sessions = {}; c.ctx = 0;
       c.history.push({ role: "ai", text: note }); addMsg(c, "ai", note);
@@ -619,15 +748,17 @@ function build() {
   api.addEventListener("execution_success", () => notify("ComfyUI đã tạo xong", "Workflow vừa chạy xong — mở để xem kết quả."));
   api.addEventListener("execution_error", (e) => notify("ComfyUI bị lỗi", String(e?.detail?.exception_message || "Workflow dừng vì lỗi").slice(0, 160)));
 
-  // Đổi tab workflow → đổi sang cuộc trò chuyện của tab đó (lượt AI ở tab cũ vẫn chạy tiếp).
-  const watchTab = async () => {
+  // Đổi tab workflow → đổi sang cuộc trò chuyện của tab đó (tạm nghỉ khi cửa sổ ẩn).
+  const watchTab = async (force = false) => {
+    if (!force && document.hidden) return;
     const a = wfStore()?.activeWorkflow; const t = a ? tabOf(a) : "";
     if (t === curTab) return;
     curTab = t; hist.classList.remove("show"); show();
     const d = pendingLoad.get(t);
-    if (d && a) { pendingLoad.delete(t); try { await loadInto(d.workflow, d, a); lastCanvas.clear(); setTimeout(syncCanvas, 500); setStatus(conv(), "Đã nạp workflow AI sửa khi bạn ở tab khác"); } catch (err) { console.error("[LNL AI] load", err); } }
+    if (d && a) { pendingLoad.delete(t); try { await loadInto(d.workflow, d, a); lastCanvas.clear(); setTimeout(() => syncCanvas(true), 500); setStatus(conv(), "Đã nạp workflow AI sửa khi bạn ở tab khác"); } catch (err) { console.error("[LNL AI] load", err); } }
   };
-  setInterval(watchTab, 400);
+  setInterval(watchTab, 500);
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) { watchTab(true); syncCanvas(true); } });
   { const a = wfStore()?.activeWorkflow; curTab = a ? tabOf(a) : ""; }
   show(); grow(); relayout();
   if (state.open) setTimeout(() => ta.focus(), 300);
@@ -639,7 +770,6 @@ app.registerExtension({
   async setup() {
     await Promise.race([loadDisk(), new Promise((r) => setTimeout(r, 3000))]);
     setInterval(syncCanvas, 3000);
-    // Không chặn khởi động: chờ vùng bên phải của ComfyUI xuất hiện rồi gắn khung.
     let tries = 0;
     const t = setInterval(() => { if (build() || ++tries > 240) clearInterval(t); }, 250);
   },

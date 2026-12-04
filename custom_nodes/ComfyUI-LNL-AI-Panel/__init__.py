@@ -9,6 +9,7 @@ import glob
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import threading
@@ -583,6 +584,9 @@ async def cancel_download(request):
 
 
 # ---------- Nhật ký server (tương đương khung Logs của Comfy Desktop) ----------
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
 @routes.get("/lnl-ai/logs")
 async def server_logs(request):
     _guard(request)
@@ -604,7 +608,7 @@ async def server_logs(request):
             f.seek(0, os.SEEK_END)
             size = f.tell()
             f.seek(max(0, size - 131072))
-            tail = f.read().decode("utf-8", "replace").splitlines()[-n:]
+            tail = [_ANSI_RE.sub("", ln) for ln in f.read().decode("utf-8", "replace").splitlines()[-n:]]
     except OSError as e:
         return web.json_response({"path": chosen, "lines": [f"Không đọc được nhật ký: {e}"]}, headers={"Cache-Control": "private, no-store"})
     return web.json_response({"path": chosen, "lines": tail}, headers={"Cache-Control": "private, no-store"})
