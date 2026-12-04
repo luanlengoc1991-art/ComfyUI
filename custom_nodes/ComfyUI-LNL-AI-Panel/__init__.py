@@ -1,17 +1,20 @@
-"""LNL AI Panel — khung ra lệnh AI (Claude Code) ngay trong ComfyUI.
+"""LNL AI Panel — khung ra lệnh AI (Claude Code / Codex) ngay trong ComfyUI.
 
-Chạy Claude Code CLI bằng tài khoản của người dùng (cùng skill, MCP, quy tắc như trong Cursor),
-stream kết quả về tab "AI" ở thanh bên trái. Canvas đang mở được chia sẻ qua /lnl-ai/canvas
+Chạy Claude Code / Codex CLI bằng tài khoản của người dùng (cùng skill, MCP, quy tắc như trong Cursor),
+stream kết quả về khung AI bên phải. Canvas đang mở được chia sẻ qua /lnl-ai/canvas
 để MCP comfyui đọc/ghi.
 """
 import asyncio
+import glob
+import hashlib
 import json
 import os
 import shutil
 import subprocess
 import threading
-import glob
 import time
+import urllib.error
+import urllib.request
 import uuid
 
 from aiohttp import web
@@ -56,18 +59,40 @@ def _seed_workflows():
 
 _seed_workflows()
 
-SYSTEM_PROMPT = f"""Bạn đang chạy trong khung "AI" bên trong app ComfyUI của người dùng (thư mục {COMFY_ROOT}, server http://127.0.0.1:8188).
+
+def _server_url() -> str:
+    port = getattr(PromptServer.instance, "port", None) or 8188
+    return f"http://127.0.0.1:{port}"
+
+
+def _system_prompt() -> str:
+    return f"""Bạn đang chạy trong khung "AI" bên trong app ComfyUI của người dùng (thư mục {COMFY_ROOT}, server {_server_url()}).
 Người dùng ra lệnh ở đây thay cho Cursor — làm việc y như Claude Code trong Cursor (đọc/sửa file, chạy lệnh, dùng skill và MCP).
 Trả lời tiếng Việt, ngắn gọn. Với việc tạo ảnh/workflow dùng MCP "comfyui":
 - comfyui_get_canvas: xem workflow đang mở trên canvas (định dạng UI + API).
 - comfyui_load_canvas: đưa workflow lên canvas cho người dùng thấy và sửa tiếp.
 - comfyui_generate_image / comfyui_run_workflow: chạy và lấy file kết quả (ảnh tự hiện trong khung chat).
-- comfyui_list_models, comfyui_status.
-- comfyui_download_model: tải model (link https, ví dụ Hugging Face …/resolve/main/<file>) vào đúng thư mục models/<loại>; comfyui_download_status xem tiến độ. Hỏi lại người dùng trước khi tải file trên 10 GB.
+- comfyui_list_models, comfyui_status, comfyui_free_vram, comfyui_interrupt, comfyui_logs.
+- comfyui_download_model: tải model (link https, ví dụ Hugging Face …/resolve/main/<file>, hỗ trợ tự nối lại file .part) vào đúng thư mục models/<loại>; comfyui_download_status xem tiến độ/tốc độ. Hỏi lại người dùng trước khi tải file trên 10 GB.
 Prompt ảnh viết tiếng Anh. Model/custom node mới cài vào thư mục ComfyUI tương ứng."""
 
 
-def _claude_exe():
+# ---------- Bộ nhớ đệm phát hiện CLI & danh sách model (tránh quét ổ đĩa lặp lại trên event loop) ----------
+_BIN_CACHE: dict[str, tuple[float, str | None]] = {}
+
+
+def _cached_bin(key: str, finder) -> str | None:
+    now = time.monotonic()
+    hit = _BIN_CACHE.get(key)
+    if hit and now < hit[0]:
+        return hit[1]
+    val = finder()
+    # Đã tìm thấy thì giữ 60s; chưa cài thì kiểm tra lại sau 5s để nhận ngay khi người dùng vừa cài xong.
+    _BIN_CACHE[key] = (now + (60.0 if val else 5.0), val)
+    return val
+
+
+def _find_claude_exe():
     exe = shutil.which("claude")
     if exe:
         return exe
@@ -75,14 +100,24 @@ def _claude_exe():
     return cand if os.path.exists(cand) else None
 
 
-def _codex_exe():
+def _find_codex_exe():
     """Codex CLI (đăng nhập ChatGPT). Ưu tiên codex.exe gốc để tránh lỗi trích dẫn của .cmd."""
     roots = [os.path.join(os.environ.get("APPDATA", ""), "npm", "node_modules", "@openai")]
     for r in roots:
+        if not os.path.isdir(r):
+            continue
         hits = glob.glob(os.path.join(r, "**", "codex.exe"), recursive=True)
         if hits:
             return sorted(hits, key=len)[0]
     return shutil.which("codex")
+
+
+def _claude_exe():
+    return _cached_bin("claude", _find_claude_exe)
+
+
+def _codex_exe():
+    return _cached_bin("codex", _find_codex_exe)
 
 
 def _tab_id(v):
@@ -100,10 +135,11 @@ def _lean_mcp_config(tab=""):
     """Chế độ Gọn: chỉ nạp MCP comfyui (bỏ các MCP khác của máy) để mỗi câu hỏi tốn ít token hơn."""
     os.makedirs(DATA_DIR, exist_ok=True)
     path = os.path.join(DATA_DIR, f"mcp-gon-{tab}.json" if tab else "mcp-gon.json")
-    node = shutil.which("node") or "node"
-    cfg = {"mcpServers": {"comfyui": {"command": node, "args": [os.path.join(COMFY_ROOT, "mcp", "comfyui-mcp.mjs")]}}}
+    node = _cached_bin("node", lambda: shutil.which("node")) or "node"
+    env = {"COMFYUI_URL": _server_url()}
     if tab:
-        cfg["mcpServers"]["comfyui"]["env"] = {"LNL_AI_TAB": tab}
+        env["LNL_AI_TAB"] = tab
+    cfg = {"mcpServers": {"comfyui": {"command": node, "args": [os.path.join(COMFY_ROOT, "mcp", "comfyui-mcp.mjs")], "env": env}}}
     text = json.dumps(cfg, ensure_ascii=False, indent=1)
     try:
         with open(path, encoding="utf-8") as f:
@@ -158,6 +194,10 @@ def _guard(request: web.Request):
         raise web.HTTPForbidden(text="forbidden")
 
 
+def _etag_of(raw: bytes) -> str:
+    return 'W/"' + hashlib.blake2b(raw, digest_size=8).hexdigest() + '"'
+
+
 def _kill(proc: subprocess.Popen):
     if proc.poll() is not None:
         return
@@ -177,7 +217,10 @@ routes = PromptServer.instance.routes
 @routes.get("/lnl-ai/info")
 async def info(request):
     _guard(request)
-    return web.json_response({"claude": _claude_exe(), "codex": _codex_exe(), "root": COMFY_ROOT, "running": len(RUNS)})
+    return web.json_response(
+        {"claude": _claude_exe(), "codex": _codex_exe(), "root": COMFY_ROOT, "url": _server_url(), "running": len(RUNS)},
+        headers={"Cache-Control": "private, no-store"},
+    )
 
 
 CLAUDE_MODELS = [
@@ -192,31 +235,57 @@ EFFORTS = {"minimal", "low", "medium", "high", "xhigh", "max", "ultra"}
 UPLOAD_DIR = os.path.join(COMFY_ROOT, "input", "lnl-ai")
 IMG_EXT = {"png", "jpg", "jpeg", "webp", "gif"}
 
+_CODEX_MODELS_MEM: dict[str, object] = {"sig": None, "items": None}
+_MODELS_RESP_MEM: dict[str, object] = {"sig": None, "body": b"", "etag": ""}
+
 
 def _codex_models():
-    """Danh sách model Codex lấy từ bộ nhớ đệm của Codex CLI (~/.codex/models_cache.json)."""
+    """Danh sách model Codex lấy từ bộ nhớ đệm của Codex CLI (~/.codex/models_cache.json), tự làm mới khi file đổi."""
     path = os.path.join(os.path.expanduser("~"), ".codex", "models_cache.json")
-    out = [{"id": "", "name": "Mặc định của Codex", "efforts": []}]
     try:
-        with open(path, encoding="utf-8") as f:
-            data = json.load(f)
-        for m in data.get("models", []):
-            if m.get("visibility") != "list" or not m.get("slug"):
-                continue
-            efforts = [e.get("effort") for e in m.get("supported_reasoning_levels", []) if e.get("effort")]
-            out.append({"id": m["slug"], "name": m.get("display_name") or m["slug"], "efforts": efforts,
-                        "default_effort": m.get("default_reasoning_level")})
-    except (OSError, ValueError):
-        pass
-    return out
+        st = os.stat(path)
+        sig = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        sig = None
+    if sig is not None and _CODEX_MODELS_MEM["sig"] == sig and _CODEX_MODELS_MEM["items"] is not None:
+        return _CODEX_MODELS_MEM["items"], sig
+    out = [{"id": "", "name": "Mặc định của Codex", "efforts": []}]
+    if sig is not None:
+        try:
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+            for m in data.get("models", []):
+                if m.get("visibility") != "list" or not m.get("slug"):
+                    continue
+                efforts = [e.get("effort") for e in m.get("supported_reasoning_levels", []) if e.get("effort")]
+                out.append({"id": m["slug"], "name": m.get("display_name") or m["slug"], "efforts": efforts,
+                            "default_effort": m.get("default_reasoning_level")})
+        except (OSError, ValueError):
+            pass
+    _CODEX_MODELS_MEM["sig"] = sig
+    _CODEX_MODELS_MEM["items"] = out
+    return out, sig
 
 
 @routes.get("/lnl-ai/models")
 async def models(request):
     _guard(request)
-    claude = [dict(m, efforts=CLAUDE_EFFORTS) for m in CLAUDE_MODELS]
-    return web.json_response({"claude": claude, "codex": _codex_models(),
-                              "have": {"claude": bool(_claude_exe()), "codex": bool(_codex_exe())}})
+    have_claude = bool(_claude_exe())
+    have_codex = bool(_codex_exe())
+    codex_list, codex_sig = _codex_models()
+    full_sig = (have_claude, have_codex, codex_sig)
+    if _MODELS_RESP_MEM["sig"] != full_sig:
+        claude = [dict(m, efforts=CLAUDE_EFFORTS) for m in CLAUDE_MODELS]
+        payload = {"claude": claude, "codex": codex_list, "have": {"claude": have_claude, "codex": have_codex}}
+        raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        _MODELS_RESP_MEM["sig"] = full_sig
+        _MODELS_RESP_MEM["body"] = raw
+        _MODELS_RESP_MEM["etag"] = _etag_of(raw)
+    etag = str(_MODELS_RESP_MEM["etag"])
+    headers = {"Cache-Control": "private, no-cache", "ETag": etag}
+    if request.headers.get("If-None-Match") == etag:
+        return web.Response(status=304, headers=headers)
+    return web.Response(body=_MODELS_RESP_MEM["body"], content_type="application/json", charset="utf-8", headers=headers)
 
 
 @routes.post("/lnl-ai/upload")
@@ -251,17 +320,33 @@ async def upload(request):
 
 STATE_FILE = os.path.join(DATA_DIR, "state.json")
 STATE_LOCK = threading.Lock()
+_STATE_MEM: dict[str, object] = {"mtime": None, "body": b"{}", "etag": _etag_of(b"{}")}
 
 
 @routes.get("/lnl-ai/state")
 async def get_state(request):
-    """Lịch sử trò chuyện và lựa chọn của khung AI, lưu trên ổ đĩa (không mất khi xoá dữ liệu trình duyệt)."""
+    """Lịch sử trò chuyện và lựa chọn của khung AI, lưu trên ổ đĩa + đệm RAM tự làm mới khi ghi."""
     _guard(request)
-    try:
-        with open(STATE_FILE, encoding="utf-8") as f:
-            return web.json_response(json.load(f))
-    except (OSError, ValueError):
-        return web.json_response({})
+    with STATE_LOCK:
+        try:
+            st = os.stat(STATE_FILE)
+            if _STATE_MEM["mtime"] != st.st_mtime_ns:
+                with open(STATE_FILE, "rb") as f:
+                    raw = f.read()
+                json.loads(raw)
+                _STATE_MEM["mtime"] = st.st_mtime_ns
+                _STATE_MEM["body"] = raw
+                _STATE_MEM["etag"] = _etag_of(raw)
+        except (OSError, ValueError):
+            _STATE_MEM["mtime"] = None
+            _STATE_MEM["body"] = b"{}"
+            _STATE_MEM["etag"] = _etag_of(b"{}")
+        raw = _STATE_MEM["body"]
+        etag = str(_STATE_MEM["etag"])
+    headers = {"Cache-Control": "private, no-store", "ETag": etag}
+    if request.headers.get("If-None-Match") == etag:
+        return web.Response(status=304, headers=headers)
+    return web.Response(body=raw, content_type="application/json", charset="utf-8", headers=headers)
 
 
 @routes.post("/lnl-ai/state")
@@ -270,83 +355,214 @@ async def put_state(request):
     data = await request.json()
     if not isinstance(data, dict) or not isinstance(data.get("convs"), list):
         return web.json_response({"error": "Sai dữ liệu"}, status=400)
-    text = json.dumps(data, ensure_ascii=False)
-    if len(text) > 20 * 1024 * 1024:
+    raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
+    if len(raw) > 20 * 1024 * 1024:
         return web.json_response({"error": "Lịch sử quá lớn"}, status=413)
     os.makedirs(DATA_DIR, exist_ok=True)
     with STATE_LOCK:
         tmp = STATE_FILE + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            f.write(text)
+        with open(tmp, "wb") as f:
+            f.write(raw)
         os.replace(tmp, STATE_FILE)
-    return web.json_response({"ok": True})
+        try:
+            _STATE_MEM["mtime"] = os.stat(STATE_FILE).st_mtime_ns
+        except OSError:
+            _STATE_MEM["mtime"] = None
+        _STATE_MEM["body"] = raw
+        _STATE_MEM["etag"] = _etag_of(raw)
+        etag = str(_STATE_MEM["etag"])
+    return web.json_response({"ok": True, "etag": etag}, headers={"Cache-Control": "private, no-store"})
 
 
-# ---------- Tải model (AI hoặc người dùng ra lệnh) ----------
-MODEL_FOLDERS = {"checkpoints", "loras", "vae", "controlnet", "upscale_models", "clip", "clip_vision", "text_encoders",
-                 "diffusion_models", "unet", "embeddings", "background_removal", "ipadapter", "style_models"}
+# ---------- Tải model (hỗ trợ tất cả thư mục v0.47, tạm dừng / nối lại file .part, tốc độ & ETA) ----------
+BASE_MODEL_FOLDERS = {
+    "checkpoints", "loras", "vae", "vae_approx", "controlnet", "upscale_models", "latent_upscale_models",
+    "clip", "clip_vision", "text_encoders", "audio_encoders", "diffusion_models", "unet", "embeddings",
+    "background_removal", "ipadapter", "style_models", "model_patches", "frame_interpolation",
+    "geometry_estimation", "optical_flow", "detection", "photomaker", "gligen", "hypernetworks",
+    "classifiers", "diffusers",
+}
+NON_MODEL_KEYS = {"custom_nodes", "configs"}
+MODEL_EXT = (".safetensors", ".sft", ".ckpt", ".pt", ".pth", ".bin", ".gguf", ".onnx")
 DOWNLOADS: dict[str, dict] = {}
+DOWNLOAD_LOCK = threading.Lock()
+
+
+def _allowed_model_folders() -> set[str]:
+    dyn = {k for k in folder_paths.folder_names_and_paths.keys() if k not in NON_MODEL_KEYS and k.replace("_", "").isalnum()}
+    return BASE_MODEL_FOLDERS | dyn
+
+
+def _resolve_model_dir(folder: str) -> str:
+    try:
+        paths = folder_paths.get_folder_paths(folder)
+        if paths:
+            return paths[0]
+    except Exception:
+        pass
+    return os.path.join(COMFY_ROOT, "models", folder)
 
 
 def _download_worker(job: dict):
-    import urllib.request
     tmp = job["path"] + ".part"
     try:
-        req = urllib.request.Request(job["url"], headers={"User-Agent": "LNL-ComfyUI"})
-        with urllib.request.urlopen(req, timeout=60) as res, open(tmp, "wb") as out:
-            job["total"] = int(res.headers.get("Content-Length") or 0)
-            while True:
-                if job.get("cancel"):
-                    raise RuntimeError("Đã huỷ")
-                chunk = res.read(1 << 20)
-                if not chunk:
-                    break
-                out.write(chunk)
-                job["done"] += len(chunk)
+        resume_from = os.path.getsize(tmp) if os.path.isfile(tmp) else 0
+        headers = {"User-Agent": "LNL-ComfyUI"}
+        if resume_from > 0:
+            headers["Range"] = f"bytes={resume_from}-"
+        req = urllib.request.Request(job["url"], headers=headers)
+        try:
+            res = urllib.request.urlopen(req, timeout=60)
+        except urllib.error.HTTPError as he:
+            if he.code == 416 and resume_from > 0:
+                os.replace(tmp, job["path"])
+                job["done"] = resume_from
+                job["total"] = resume_from
+                job["speed_bps"] = 0
+                job["eta_sec"] = 0
+                job["state"] = "done"
+                return
+            raise
+
+        with res:
+            code = getattr(res, "status", 200)
+            clen = int(res.headers.get("Content-Length") or 0)
+            if code == 206 and resume_from > 0:
+                mode = "ab"
+                job["done"] = resume_from
+                cr = res.headers.get("Content-Range") or ""
+                if "/" in cr and cr.rsplit("/", 1)[-1].isdigit():
+                    job["total"] = int(cr.rsplit("/", 1)[-1])
+                elif clen:
+                    job["total"] = resume_from + clen
+            else:
+                mode = "wb"
+                job["done"] = 0
+                job["total"] = clen
+
+            last_t = time.monotonic()
+            last_b = job["done"]
+            with open(tmp, mode) as out:
+                while True:
+                    if job.get("cancel"):
+                        job["speed_bps"] = 0
+                        job["eta_sec"] = None
+                        job["state"] = "cancelled"
+                        break
+                    if job.get("pause"):
+                        job["speed_bps"] = 0
+                        job["eta_sec"] = None
+                        job["state"] = "paused"
+                        return
+                    chunk = res.read(1 << 20)
+                    if not chunk:
+                        break
+                    out.write(chunk)
+                    job["done"] += len(chunk)
+                    now = time.monotonic()
+                    dt = now - last_t
+                    if dt >= 0.4:
+                        spd = int((job["done"] - last_b) / dt)
+                        prev = job.get("speed_bps") or spd
+                        job["speed_bps"] = int(prev * 0.4 + spd * 0.6)
+                        rem = max(0, (job["total"] or 0) - job["done"])
+                        job["eta_sec"] = int(rem / job["speed_bps"]) if job["speed_bps"] > 0 and job["total"] else None
+                        last_t = now
+                        last_b = job["done"]
+
+        if job.get("cancel"):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            return
+
         os.replace(tmp, job["path"])
+        job["speed_bps"] = 0
+        job["eta_sec"] = 0
         job["state"] = "done"
-    except Exception as e:  # noqa: BLE001 — báo lỗi cho người dùng, không làm sập server
+    except Exception as e:  # noqa: BLE001 — giữ lại file .part khi đứt mạng để người dùng bấm Tiếp tục
+        job["speed_bps"] = 0
+        job["eta_sec"] = None
         job["state"] = "error"
         job["error"] = str(e)
-        try:
-            os.remove(tmp)
-        except OSError:
-            pass
+
+
+def _public_job(j: dict) -> dict:
+    return {k: v for k, v in j.items() if k not in ("cancel", "pause")}
 
 
 @routes.post("/lnl-ai/download")
 async def download_model(request):
     _guard(request)
     data = await request.json()
-    url = str(data.get("url") or "")
-    folder = str(data.get("folder") or "")
+    url = str(data.get("url") or "").strip()
+    folder = str(data.get("folder") or "").strip()
+    allowed = _allowed_model_folders()
     if not url.startswith("https://"):
         return web.json_response({"error": "Chỉ nhận link https"}, status=400)
-    if folder not in MODEL_FOLDERS:
-        return web.json_response({"error": "Thư mục model không hợp lệ", "folders": sorted(MODEL_FOLDERS)}, status=400)
+    if folder not in allowed:
+        return web.json_response({"error": "Thư mục model không hợp lệ", "folders": sorted(allowed)}, status=400)
     name = os.path.basename(str(data.get("filename") or url.split("?")[0].rstrip("/").split("/")[-1]))
-    if not name or name.startswith(".") or not name.lower().endswith((".safetensors", ".ckpt", ".pt", ".pth", ".bin", ".gguf", ".onnx")):
-        return web.json_response({"error": "Tên file model không hợp lệ (cần .safetensors/.ckpt/.pt/.pth/.bin/.gguf/.onnx)"}, status=400)
-    base = os.path.join(COMFY_ROOT, "models", folder)
+    if not name or name.startswith(".") or not name.lower().endswith(MODEL_EXT):
+        return web.json_response({"error": f"Tên file model không hợp lệ (cần {'/'.join(MODEL_EXT)})"}, status=400)
+    base = _resolve_model_dir(folder)
     os.makedirs(base, exist_ok=True)
     path = os.path.join(base, name)
     if os.path.exists(path):
         return web.json_response({"ok": True, "exists": True, "path": path})
-    for j in DOWNLOADS.values():
-        if j["path"] == path and j["state"] == "running":
-            return web.json_response({"ok": True, "id": j["id"], "running": True})
-    jid = uuid.uuid4().hex[:10]
-    job = {"id": jid, "url": url, "folder": folder, "name": name, "path": path, "done": 0, "total": 0,
-           "state": "running", "error": "", "at": time.time()}
-    DOWNLOADS[jid] = job
+    with DOWNLOAD_LOCK:
+        for j in DOWNLOADS.values():
+            if j["path"] == path:
+                if j["state"] == "running":
+                    return web.json_response({"ok": True, "id": j["id"], "running": True})
+                if j["state"] in ("paused", "error"):
+                    j["pause"] = False
+                    j["cancel"] = False
+                    j["error"] = ""
+                    j["state"] = "running"
+                    threading.Thread(target=_download_worker, args=(j,), daemon=True).start()
+                    return web.json_response({"ok": True, "id": j["id"], "resumed": True})
+        jid = uuid.uuid4().hex[:10]
+        part_size = os.path.getsize(path + ".part") if os.path.isfile(path + ".part") else 0
+        job = {"id": jid, "url": url, "folder": folder, "name": name, "path": path, "done": part_size, "total": 0,
+               "speed_bps": 0, "eta_sec": None, "state": "running", "error": "", "at": time.time()}
+        DOWNLOADS[jid] = job
     threading.Thread(target=_download_worker, args=(job,), daemon=True).start()
-    return web.json_response({"ok": True, "id": jid})
+    return web.json_response({"ok": True, "id": jid, "resumed": part_size > 0})
 
 
 @routes.get("/lnl-ai/downloads")
 async def list_downloads(request):
     _guard(request)
-    return web.json_response([{k: v for k, v in j.items() if k != "cancel"} for j in DOWNLOADS.values()])
+    return web.json_response([_public_job(j) for j in DOWNLOADS.values()], headers={"Cache-Control": "private, no-store"})
+
+
+@routes.post("/lnl-ai/download/pause")
+async def pause_download(request):
+    _guard(request)
+    data = await request.json()
+    job = DOWNLOADS.get(str(data.get("id") or ""))
+    if job and job["state"] == "running":
+        job["pause"] = True
+    return web.json_response({"ok": bool(job)})
+
+
+@routes.post("/lnl-ai/download/resume")
+async def resume_download(request):
+    _guard(request)
+    data = await request.json()
+    with DOWNLOAD_LOCK:
+        job = DOWNLOADS.get(str(data.get("id") or ""))
+        if not job:
+            return web.json_response({"ok": False, "error": "Không tìm thấy lượt tải"}, status=404)
+        if job["state"] in ("paused", "error"):
+            job["pause"] = False
+            job["cancel"] = False
+            job["error"] = ""
+            job["state"] = "running"
+            threading.Thread(target=_download_worker, args=(job,), daemon=True).start()
+    return web.json_response({"ok": True, "id": job["id"]})
 
 
 @routes.post("/lnl-ai/download/cancel")
@@ -356,7 +572,71 @@ async def cancel_download(request):
     job = DOWNLOADS.get(str(data.get("id") or ""))
     if job:
         job["cancel"] = True
+        job["pause"] = False
+        if job["state"] in ("paused", "error"):
+            job["state"] = "cancelled"
+            try:
+                os.remove(job["path"] + ".part")
+            except OSError:
+                pass
     return web.json_response({"ok": bool(job)})
+
+
+# ---------- Nhật ký server (tương đương khung Logs của Comfy Desktop) ----------
+@routes.get("/lnl-ai/logs")
+async def server_logs(request):
+    _guard(request)
+    try:
+        n = max(20, min(500, int(request.query.get("lines") or 120)))
+    except ValueError:
+        n = 120
+    user_dir = folder_paths.get_user_directory()
+    candidates = [
+        os.path.join(user_dir, "comfyui-launcher.log"),
+        os.path.join(user_dir, "comfyui.log"),
+        os.path.join(COMFY_ROOT, "comfyui.log"),
+    ]
+    chosen = next((p for p in candidates if os.path.isfile(p)), None)
+    if not chosen:
+        return web.json_response({"path": None, "lines": []}, headers={"Cache-Control": "private, no-store"})
+    try:
+        with open(chosen, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            f.seek(max(0, size - 131072))
+            tail = f.read().decode("utf-8", "replace").splitlines()[-n:]
+    except OSError as e:
+        return web.json_response({"path": chosen, "lines": [f"Không đọc được nhật ký: {e}"]}, headers={"Cache-Control": "private, no-store"})
+    return web.json_response({"path": chosen, "lines": tail}, headers={"Cache-Control": "private, no-store"})
+
+
+# ---------- Canvas từng tab (đệm RAM + ghi đĩa đồng bộ) ----------
+_CANVAS_MEM: dict[str, dict] = {}
+_CANVAS_LOCK = threading.Lock()
+
+
+def _read_canvas_cached(path: str) -> dict | None:
+    with _CANVAS_LOCK:
+        hit = _CANVAS_MEM.get(path)
+        if hit is not None:
+            return hit
+    if not os.path.exists(path):
+        return None
+    try:
+        with open(path, encoding="utf-8") as f:
+            obj = json.load(f)
+        with _CANVAS_LOCK:
+            _CANVAS_MEM[path] = obj
+        return obj
+    except (OSError, ValueError):
+        return None
+
+
+def _write_canvas_cached(path: str, data: dict):
+    with _CANVAS_LOCK:
+        _CANVAS_MEM[path] = data
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
 
 
 @routes.post("/lnl-ai/canvas")
@@ -367,18 +647,14 @@ async def save_canvas(request):
     tab = _tab_id(data.get("tab"))
     if tab:
         path = os.path.join(CANVAS_DIR, tab + ".json")
-        if not data.get("api") and os.path.exists(path):
-            try:  # tab đang ẩn chỉ gửi dạng UI: giữ bản API lần trước
-                with open(path, encoding="utf-8") as f:
-                    data["api"] = json.load(f).get("api")
-            except (OSError, ValueError):
-                pass
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False)
+        if not data.get("api"):
+            prev = _read_canvas_cached(path)
+            if prev and prev.get("api"):
+                data["api"] = prev.get("api")
+        _write_canvas_cached(path, data)
     if data.get("active") or not tab:
-        with open(CANVAS_FILE, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False)
-    return web.json_response({"ok": True})
+        _write_canvas_cached(CANVAS_FILE, data)
+    return web.json_response({"ok": True}, headers={"Cache-Control": "private, no-store"})
 
 
 @routes.get("/lnl-ai/canvas")
@@ -386,12 +662,12 @@ async def get_canvas(request):
     _guard(request)
     tab = _tab_id(request.query.get("tab")) or _default_tab()
     path = os.path.join(CANVAS_DIR, tab + ".json") if tab else CANVAS_FILE
-    if tab and not os.path.exists(path):
-        return web.json_response({"error": "Tab này chưa có canvas (mở tab đó trong ComfyUI một lần)", "tab": tab}, status=404)
-    if not os.path.exists(path):
+    obj = _read_canvas_cached(path)
+    if obj is None:
+        if tab:
+            return web.json_response({"error": "Tab này chưa có canvas (mở tab đó trong ComfyUI một lần)", "tab": tab}, status=404)
         return web.json_response({"error": "Chưa có canvas (mở ComfyUI trong trình duyệt/app trước)"}, status=404)
-    with open(path, encoding="utf-8") as f:
-        return web.json_response(json.load(f))
+    return web.json_response(obj, headers={"Cache-Control": "private, no-store"})
 
 
 @routes.post("/lnl-ai/canvas/load")
@@ -441,12 +717,14 @@ async def chat(request):
     if images:
         message += "\n\n[Ảnh đính kèm — đọc bằng công cụ Read:]\n" + "\n".join(images)
 
+    sys_prompt = _system_prompt()
+    srv_url = _server_url()
     if agent == "claude":
         exe = _claude_exe()
         if not exe:
             return web.json_response({"error": "Không tìm thấy Claude Code (claude.exe). Cài Claude Code rồi thử lại."}, status=500)
         args = [exe, "-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
-                "--permission-mode", mode, "--append-system-prompt", SYSTEM_PROMPT,
+                "--permission-mode", mode, "--append-system-prompt", sys_prompt,
                 "--exclude-dynamic-system-prompt-sections"]  # phần đầu giống nhau giữa các phiên → đọc lại từ cache
         if lean:
             # Gọn: chỉ MCP comfyui, bỏ hook/plugin/skill của máy (~80k → ~50k token mỗi câu, nhanh gấp đôi).
@@ -471,8 +749,10 @@ async def chat(request):
         if mode != "plan":
             # Chạy nền không có ai bấm duyệt: cho phép sẵn các tool ComfyUI (chỉ server comfyui).
             args += ["-c", "mcp_servers.comfyui.default_tools_approval_mode=\"approve\""]
+        mcp_env = [f"COMFYUI_URL=\"{srv_url}\""]
         if tab:
-            args += ["-c", f"mcp_servers.comfyui.env={{LNL_AI_TAB=\"{tab}\"}}"]
+            mcp_env.append(f"LNL_AI_TAB=\"{tab}\"")
+        args += ["-c", "mcp_servers.comfyui.env={" + ", ".join(mcp_env) + "}"]
         if model:
             args += ["-m", model]
         if effort:
@@ -482,10 +762,11 @@ async def chat(request):
         if sid:
             args += ["resume", sid]
         else:
-            message = SYSTEM_PROMPT.replace("Claude Code", "Codex") + "\n\n---\n" + message
+            message = sys_prompt.replace("Claude Code", "Codex") + "\n\n---\n" + message
         args += ["-"]
 
     env = _account_env()
+    env["COMFYUI_URL"] = srv_url
     if tab:
         env["LNL_AI_TAB"] = tab  # MCP comfyui (chế độ Đầy đủ) kế thừa biến này
     proc = subprocess.Popen(args, cwd=COMFY_ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE,

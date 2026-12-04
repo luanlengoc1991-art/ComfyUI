@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// ComfyUI MCP server (stdio, không cần thư viện ngoài) — cho Claude Code / Codex ra lệnh tạo ảnh.
+// ComfyUI MCP server (stdio, không cần thư viện ngoài) — cho Claude Code / Codex ra lệnh tạo ảnh & quản lý ComfyUI.
 import { spawn } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
@@ -8,7 +8,7 @@ import readline from 'node:readline';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = process.env.COMFYUI_ROOT || path.resolve(HERE, '..');
-const URL_BASE = process.env.COMFYUI_URL || 'http://127.0.0.1:8188';
+const URL_FILE = path.join(ROOT, 'user', 'comfyui-url.txt');
 // Khung AI trong ComfyUI chạy mỗi tab một phiên: công cụ canvas chỉ đọc/ghi đúng tab đó.
 const TAB = /^[A-Za-z0-9]{1,24}$/.test(process.env.LNL_AI_TAB || '') ? process.env.LNL_AI_TAB : '';
 const EXE = path.join(ROOT, 'ComfyUI.exe');
@@ -16,8 +16,19 @@ const OUT = path.join(ROOT, 'output');
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+function getBaseUrl() {
+  if (process.env.COMFYUI_URL) return process.env.COMFYUI_URL.replace(/\/+$/, '');
+  try {
+    if (existsSync(URL_FILE)) {
+      const u = readFileSync(URL_FILE, 'utf8').trim();
+      if (/^https?:\/\/127\.0\.0\.1:\d+$/.test(u)) return u;
+    }
+  } catch {}
+  return 'http://127.0.0.1:8188';
+}
+
 async function api(p, init) {
-  const res = await fetch(URL_BASE + p, init);
+  const res = await fetch(getBaseUrl() + p, init);
   const text = await res.text();
   if (!res.ok) throw new Error(`ComfyUI ${p} → ${res.status}: ${text.slice(0, 800)}`);
   return text ? JSON.parse(text) : null;
@@ -42,7 +53,7 @@ async function listModels(kind) {
 async function pickCheckpoint(name) {
   const ckpts = await listModels('checkpoints');
   if (!ckpts.length) throw new Error('Chưa có model nào trong ComfyUI\\models\\checkpoints');
-  if (!name) return ckpts.find((c) => /juggernaut/i.test(c)) || ckpts[0];
+  if (!name) return ckpts.find((c) => /juggernaut|realvis/i.test(c)) || ckpts[0];
   const hit = ckpts.find((c) => c === name) || ckpts.find((c) => c.toLowerCase().includes(name.toLowerCase()));
   if (!hit) throw new Error(`Không có checkpoint "${name}". Có: ${ckpts.join(', ')}`);
   return hit;
@@ -113,7 +124,7 @@ function imageContent(file) {
 const TOOLS = [
   {
     name: 'comfyui_generate_image',
-    description: 'Tạo ảnh bằng ComfyUI trên máy (GPU RTX 3060 Ti). Prompt nên viết tiếng Anh. Mặc định model Juggernaut XL (ảnh chân thực), 1024x1024, 30 bước, CFG 4.5. Tự mở ComfyUI nếu chưa chạy. Trả về đường dẫn file PNG trong ComfyUI\\output.',
+    description: 'Tạo ảnh bằng ComfyUI trên máy (GPU NVIDIA RTX). Prompt nên viết tiếng Anh. Mặc định chọn checkpoint ảnh chân thực (Juggernaut / RealVis XL), 1024x1024, 30 bước, CFG 4.5. Tự mở ComfyUI nếu chưa chạy. Trả về đường dẫn file PNG trong ComfyUI\\output.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -122,7 +133,7 @@ const TOOLS = [
         width: { type: 'integer', default: 1024 }, height: { type: 'integer', default: 1024 },
         steps: { type: 'integer', default: 30 }, cfg: { type: 'number', default: 4.5 },
         seed: { type: 'integer' }, count: { type: 'integer', default: 1, description: '1–4 ảnh' },
-        checkpoint: { type: 'string', description: 'Tên (hoặc một phần tên) checkpoint; bỏ trống = Juggernaut' },
+        checkpoint: { type: 'string', description: 'Tên (hoặc một phần tên) checkpoint; bỏ trống = tự chọn' },
         sampler: { type: 'string', default: 'dpmpp_2m' }, scheduler: { type: 'string', default: 'karras' },
         loras: { type: 'array', items: { type: 'object', properties: { name: { type: 'string' }, strength: { type: 'number' } }, required: ['name'] } },
         filename_prefix: { type: 'string', default: 'mcp' },
@@ -138,13 +149,28 @@ const TOOLS = [
   },
   {
     name: 'comfyui_list_models',
-    description: 'Liệt kê model đã cài (checkpoints, loras, vae, upscale_models, controlnet...).',
+    description: 'Liệt kê model đã cài (checkpoints, loras, vae, upscale_models, controlnet, diffusion_models, text_encoders, background_removal, model_patches...).',
     inputSchema: { type: 'object', properties: { kind: { type: 'string', description: 'Bỏ trống để xem các loại chính' } } },
   },
   {
     name: 'comfyui_status',
-    description: 'Trạng thái ComfyUI: đang chạy chưa, GPU/VRAM, hàng đợi.',
+    description: 'Trạng thái ComfyUI: đang chạy chưa, phiên bản, GPU/VRAM, hàng đợi.',
     inputSchema: { type: 'object', properties: { start: { type: 'boolean', description: 'Mở ComfyUI nếu chưa chạy' } } },
+  },
+  {
+    name: 'comfyui_free_vram',
+    description: 'Gỡ các model đang nạp trên GPU và giải phóng VRAM / RAM cho máy.',
+    inputSchema: { type: 'object', properties: { unload_models: { type: 'boolean', default: true }, free_memory: { type: 'boolean', default: true } } },
+  },
+  {
+    name: 'comfyui_interrupt',
+    description: 'Ngắt lượt đang chạy trên ComfyUI (hoặc xoá hàng đợi chờ).',
+    inputSchema: { type: 'object', properties: { clear_queue: { type: 'boolean', default: false, description: 'Xoá cả các lượt đang xếp hàng chờ' } } },
+  },
+  {
+    name: 'comfyui_logs',
+    description: 'Xem các dòng nhật ký gần nhất của ComfyUI server để kiểm tra lỗi custom node / model / workflow.',
+    inputSchema: { type: 'object', properties: { lines: { type: 'integer', default: 80, description: 'Số dòng cuối (20–400)' } } },
   },
   {
     name: 'comfyui_get_canvas',
@@ -158,12 +184,12 @@ const TOOLS = [
   },
   {
     name: 'comfyui_download_model',
-    description: 'Tải một model về thư mục models/<folder> của ComfyUI (chạy nền). url phải là https (Hugging Face: dùng link …/resolve/main/<file>). folder: checkpoints, loras, vae, controlnet, upscale_models, clip, clip_vision, text_encoders, diffusion_models, unet, embeddings, background_removal, ipadapter, style_models.',
+    description: 'Tải một model về thư mục models/<folder> của ComfyUI (chạy nền, tự nối lại file .part nếu đứt mạng). url phải là https (Hugging Face: dùng link …/resolve/main/<file>). folder: checkpoints, loras, vae, controlnet, upscale_models, latent_upscale_models, clip, clip_vision, text_encoders, audio_encoders, diffusion_models, unet, embeddings, background_removal, ipadapter, style_models, model_patches, frame_interpolation, detection...',
     inputSchema: { type: 'object', properties: { url: { type: 'string' }, folder: { type: 'string' }, filename: { type: 'string', description: 'Tên file lưu (mặc định lấy từ link)' } }, required: ['url', 'folder'] },
   },
   {
     name: 'comfyui_download_status',
-    description: 'Xem tiến độ các lượt tải model (đã tải / tổng dung lượng, xong hay lỗi).',
+    description: 'Xem tiến độ, tốc độ (MB/s) và thời gian còn lại của các lượt tải model.',
     inputSchema: { type: 'object', properties: {} },
   },
 ];
@@ -174,11 +200,27 @@ async function callTool(name, a = {}) {
     if (!(await isUp())) return { text: 'ComfyUI chưa chạy. Gọi lại với start=true hoặc mở ComfyUI.exe.' };
     const [s, q] = await Promise.all([api('/system_stats'), api('/queue')]);
     const d = s.devices?.[0];
-    return { text: JSON.stringify({ running: true, version: s.system?.comfyui_version, gpu: d?.name, vram_free_gb: d && +(d.vram_free / 2 ** 30).toFixed(2), vram_total_gb: d && +(d.vram_total / 2 ** 30).toFixed(2), queue_running: q.queue_running?.length, queue_pending: q.queue_pending?.length, root: ROOT }, null, 2) };
+    return { text: JSON.stringify({ running: true, url: getBaseUrl(), version: s.system?.comfyui_version, gpu: d?.name, vram_free_gb: d && +(d.vram_free / 2 ** 30).toFixed(2), vram_total_gb: d && +(d.vram_total / 2 ** 30).toFixed(2), queue_running: q.queue_running?.length, queue_pending: q.queue_pending?.length, root: ROOT }, null, 2) };
   }
   await ensureUp();
+  if (name === 'comfyui_free_vram') {
+    await api('/free', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ unload_models: a.unload_models !== false, free_memory: a.free_memory !== false }) });
+    const s = await api('/system_stats');
+    const d = s.devices?.[0];
+    return { text: `Đã giải phóng VRAM/RAM. VRAM trống hiện tại: ${d ? (d.vram_free / 2 ** 30).toFixed(2) : '?'} / ${d ? (d.vram_total / 2 ** 30).toFixed(2) : '?'} GB.` };
+  }
+  if (name === 'comfyui_interrupt') {
+    await api('/interrupt', { method: 'POST' });
+    if (a.clear_queue) await api('/queue', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ clear: true }) });
+    return { text: a.clear_queue ? 'Đã ngắt lượt đang chạy và xoá hàng đợi.' : 'Đã gửi lệnh ngắt lượt đang chạy.' };
+  }
+  if (name === 'comfyui_logs') {
+    const n = Math.min(Math.max(Number(a.lines) || 80, 20), 400);
+    const j = await api(`/lnl-ai/logs?lines=${n}`, { headers: { 'X-LNL-AI': '1' } });
+    return { text: (j.lines || []).join('\n') || 'Chưa có dòng nhật ký nào.' };
+  }
   if (name === 'comfyui_list_models') {
-    const kinds = a.kind ? [a.kind] : ['checkpoints', 'loras', 'vae', 'upscale_models', 'controlnet', 'diffusion_models', 'text_encoders'];
+    const kinds = a.kind ? [a.kind] : ['checkpoints', 'loras', 'vae', 'upscale_models', 'controlnet', 'diffusion_models', 'text_encoders', 'background_removal', 'model_patches'];
     const out = {};
     for (const k of kinds) out[k] = await listModels(k);
     return { text: JSON.stringify(out, null, 2) };
@@ -207,13 +249,23 @@ async function callTool(name, a = {}) {
   }
   if (name === 'comfyui_download_model' || name === 'comfyui_download_status') {
     const H = { 'Content-Type': 'application/json', 'X-LNL-AI': '1' };
+    const base = getBaseUrl();
     const r = name === 'comfyui_download_model'
-      ? await fetch(URL_BASE + '/lnl-ai/download', { method: 'POST', headers: H, body: JSON.stringify(a) })
-      : await fetch(URL_BASE + '/lnl-ai/downloads', { headers: H });
+      ? await fetch(base + '/lnl-ai/download', { method: 'POST', headers: H, body: JSON.stringify(a) })
+      : await fetch(base + '/lnl-ai/downloads', { headers: H });
     const j = await r.json();
     if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
-    if (Array.isArray(j)) return { text: j.map((d) => `${d.name} (${d.folder}): ${d.state}${d.error ? ' – ' + d.error : ''} · ${(d.done / 1048576).toFixed(0)}/${d.total ? (d.total / 1048576).toFixed(0) : '?'} MB`).join('\n') || 'Chưa có lượt tải nào' };
-    return { text: j.exists ? `Đã có sẵn: ${j.path}` : j.running ? 'Đang tải rồi (id ' + j.id + ')' : 'Bắt đầu tải (id ' + j.id + '). Dùng comfyui_download_status để xem tiến độ.' };
+    if (Array.isArray(j)) {
+      return {
+        text: j.map((d) => {
+          const mb = `${(d.done / 1048576).toFixed(0)}/${d.total ? (d.total / 1048576).toFixed(0) : '?'} MB`;
+          const spd = d.speed_bps ? ` · ${(d.speed_bps / 1048576).toFixed(1)} MB/s` : '';
+          const eta = d.eta_sec != null && d.state === 'running' ? ` · còn ${d.eta_sec}s` : '';
+          return `${d.name} (${d.folder}): ${d.state}${d.error ? ' – ' + d.error : ''} · ${mb}${spd}${eta}`;
+        }).join('\n') || 'Chưa có lượt tải nào',
+      };
+    }
+    return { text: j.exists ? `Đã có sẵn: ${j.path}` : j.running ? `Đang tải rồi (id ${j.id})` : `${j.resumed ? 'Tiếp tục tải từ file .part' : 'Bắt đầu tải'} (id ${j.id}). Dùng comfyui_download_status để xem tiến độ.` };
   }
   throw new Error(`Không có tool ${name}`);
 }
@@ -229,7 +281,7 @@ rl.on('line', async (line) => {
   if (id === undefined) return; // notification
   try {
     if (method === 'initialize') {
-      return send({ jsonrpc: '2.0', id, result: { protocolVersion: params?.protocolVersion || '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'comfyui', version: '1.0.0' }, instructions: 'ComfyUI chạy trên máy người dùng (D:\\CLAUDE CURSO WEBSITE LUAN\\ComfyUI). Dùng comfyui_generate_image để tạo ảnh; prompt tiếng Anh; ảnh lưu ở ComfyUI\\output.' } });
+      return send({ jsonrpc: '2.0', id, result: { protocolVersion: params?.protocolVersion || '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'comfyui', version: '1.2.0' }, instructions: `ComfyUI chạy trên máy người dùng (${ROOT}). Dùng comfyui_generate_image để tạo ảnh; prompt tiếng Anh; ảnh lưu ở ComfyUI\\output.` } });
     }
     if (method === 'ping') return send({ jsonrpc: '2.0', id, result: {} });
     if (method === 'tools/list') return send({ jsonrpc: '2.0', id, result: { tools: TOOLS } });
